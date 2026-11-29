@@ -4,7 +4,8 @@
  * Actions: createNotice | updateNotice | deleteNotice | issueNotice | retryEmails | archiveNotice | updateCloseDate
  *
  * Requires authenticated session (admin/pricing role).
- * ADDITIVE: does not modify any existing tender, invitation, submission, or document logic.
+ * issueNotice also files the notice's uploaded attachments into tenders.documents
+ * under an "NTT/<number> - <title>" folder; nothing else here touches tender documents.
  */
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import { Resend } from 'npm:resend@4.0.0';
@@ -150,6 +151,64 @@ function buildNoticeEmail({ notice, tender, invitation, attachments, branding, t
   return { subject, html: buildWrapper(bodyContent, branding) };
 }
 
+// Folder an issued NTT's files land in on the tender's Documents tab:
+// "NTT/NTT-003 - Revised Drawings". Slashes in the title would split it into
+// extra folders, so they become dashes.
+function nttFolderPath(notice: any): string {
+  const title = String(notice.title || '')
+    .replace(/[\/\\]+/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+  return `NTT/${title ? `${notice.notice_number} - ${title}` : notice.notice_number}`;
+}
+
+// Adds the notice's newly uploaded attachments to tenders.documents under the
+// notice's NTT folder, so the tender keeps a record of what went out (and late
+// invitees see it on the portal). Attachments ticked from the tender's existing
+// documents are already there and are skipped by file_url, which also makes a
+// second run a no-op. Returns how many documents were added.
+async function fileNoticeDocuments(notice: any, attachments: any[], issuedAt: string): Promise<number> {
+  // Fresh read right before the write — someone may have uploaded to the
+  // Documents tab since this request loaded the tender.
+  const { data: row, error: readErr } = await supabaseAdmin
+    .from('tenders').select('documents').eq('id', notice.tender_id).single();
+  if (readErr) throw new Error(`Could not read tender documents: ${readErr.message}`);
+
+  const docs: any[] = Array.isArray(row?.documents) ? row.documents : [];
+  const have = new Set(docs.map((d: any) => d?.file_url).filter(Boolean));
+  const folderPath = nttFolderPath(notice);
+  const added: any[] = [];
+
+  for (const a of attachments) {
+    const url = a?.file_url;
+    if (!url || have.has(url)) continue;
+    have.add(url);
+    const fileName = a.file_name || url.split('?')[0].split('/').pop() || 'Document';
+    const ext = (/\.([a-z0-9]{1,8})$/i.exec(fileName) || /\.([a-z0-9]{1,8})(?:\?|$)/i.exec(url))?.[1] || '';
+    // Same shape the Documents tab's own uploads write (tenderUploadEngine).
+    added.push({
+      name:            fileName.replace(/\.[^.]+$/, '') || fileName,
+      file_url:        url,
+      file_type:       (ext || 'File').toUpperCase(),
+      category:        'Other',
+      folder_path:     folderPath,
+      relative_path:   `${folderPath}/${fileName}`,
+      folder_id:       null,
+      upload_batch_id: `ntt_${notice.id}`,
+      uploaded_at:     issuedAt,
+    });
+  }
+  if (added.length === 0) return 0;
+
+  const { error: writeErr } = await supabaseAdmin
+    .from('tenders')
+    .update({ documents: [...docs, ...added], updated_at: issuedAt })
+    .eq('id', notice.tender_id);
+  if (writeErr) throw new Error(`Could not save tender documents: ${writeErr.message}`);
+  return added.length;
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
 
@@ -287,6 +346,19 @@ Deno.serve(async (req: Request) => {
         .update({ status: 'Issued', issue_date: issuedAt, updated_at: issuedAt })
         .eq('id', noticeId);
 
+      // File the uploaded attachments into the tender's Documents tab under
+      // NTT/<number> - <title>. Done before the emails so a slow send can't
+      // leave it undone. A failure here never stops the notice going out —
+      // it is reported back so the panel can say so.
+      let documentsFiled = 0;
+      let documentsError: string | null = null;
+      try {
+        documentsFiled = await fileNoticeDocuments(notice, attachments ?? [], issuedAt);
+      } catch (e: any) {
+        documentsError = e?.message || 'Unknown error';
+        console.error('[issueNTT] filing NTT documents failed:', documentsError);
+      }
+
       // Get branding
       const { data: brandingsData } = await supabaseAdmin.from('email_branding').select('*');
       const branding    = (brandingsData ?? [])[0] || {};
@@ -336,6 +408,8 @@ Deno.serve(async (req: Request) => {
           emails_sent:   sent,
           emails_failed: failed,
           failed_recipients: failedRecipients,
+          documents_filed: documentsFiled,
+          documents_error: documentsError,
         },
         created_at: issuedAt,
       }).then(() => {});
@@ -355,6 +429,9 @@ Deno.serve(async (req: Request) => {
         emails_sent:   sent,
         emails_failed: failed,
         failed_recipients: failedRecipients,
+        documents_filed: documentsFiled,
+        documents_folder: nttFolderPath(notice),
+        documents_error: documentsError,
       }, { headers: corsHeaders });
     }
 

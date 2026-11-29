@@ -84,6 +84,8 @@ export default function TenderNTTPanel({ tender, canManage }) {
     try {
       const res = await invokeFunction('issueNTT', { action: 'issueNotice', noticeId: confirmIssue });
       queryClient.invalidateQueries({ queryKey: ['tenderNotices', tender.id] });
+      // Issuing files the uploaded attachments into the Documents tab (NTT folder).
+      queryClient.invalidateQueries({ queryKey: ['tender', tender.id] });
 
       const notice = notices.find(n => n.id === confirmIssue);
       // If Closing Date Extension and has a proposed new close date — ask user to confirm date update
@@ -96,6 +98,9 @@ export default function TenderNTTPanel({ tender, canManage }) {
         failed:     res.data.emails_failed || 0,
         recipients: res.data.failed_recipients || [],
         noticeId:   confirmIssue,
+        docsFiled:  res.data.documents_filed || 0,
+        docsFolder: res.data.documents_folder || '',
+        docsError:  res.data.documents_error || '',
       });
     } catch (e) {
       toast({ variant: 'destructive', title: 'Failed to issue NTT', description: e?.message || 'Unknown error' });
@@ -200,6 +205,17 @@ export default function TenderNTTPanel({ tender, canManage }) {
               NTT issued — {issueResult.sent} email{issueResult.sent !== 1 ? 's' : ''} sent
               {issueResult.failed > 0 && `, ${issueResult.failed} failed`}
             </p>
+            {issueResult.docsFiled > 0 && (
+              <p className="text-xs text-green-700 mt-0.5">
+                {issueResult.docsFiled} file{issueResult.docsFiled !== 1 ? 's' : ''} added to Documents
+                under <strong>{issueResult.docsFolder.replace(/\//g, ' / ')}</strong>
+              </p>
+            )}
+            {issueResult.docsError && (
+              <p className="text-xs text-amber-700 mt-0.5">
+                The notice went out, but its files could not be added to Documents: {issueResult.docsError}
+              </p>
+            )}
             {issueResult.failed > 0 && issueResult.recipients.length > 0 && (
               <div className="mt-1">
                 <p className="text-amber-700 text-xs">Failed: {issueResult.recipients.join(', ')}</p>
@@ -538,7 +554,9 @@ function NTTForm({ value, onChange, tender, uploading, setUploading }) {
             <Upload className="w-4 h-4" />
             {uploading ? 'Uploading...' : 'Choose files'}
           </Button>
-          <p className="text-xs text-muted-foreground mt-1">Files will be stored under the NTT folder</p>
+          <p className="text-xs text-muted-foreground mt-1">
+            When the notice is issued, uploaded files are added to the tender's Documents in an NTT folder
+          </p>
         </div>
         {uploadError && <p className="text-xs text-red-600 mt-1">{uploadError}</p>}
       </div>
