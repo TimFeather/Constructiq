@@ -290,32 +290,59 @@ export async function updateTaskConstraint(taskId, constraint, allTasks, options
   return applyScheduleUpdate(taskId, { constraint }, allTasks, options);
 }
 
+function localTodayStr() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 /**
- * Update percent complete and actual dates.
+ * The dates a task is drawn at right now — what "as planned" means when a
+ * progress update backfills its actual dates. Uses the caller's schedule when
+ * given (the Programme page's map, built per project), else runs the engine.
+ * Stored dates are only the fallback: on a published programme they can lag
+ * what the Gantt shows, and backfilling from them would move the task.
  *
- * Pure percent bumps don't move other tasks (fast path: direct save).
- * But a REAL SLIP — an actual start/finish that differs from the planned
- * date — reruns the engine so late-finishing predecessors push their
- * successors (and early finishes pull them in).
+ * @returns {{ start: string|null, finish: string|null }}
  */
-/** The progress fields a % update writes: backfilled actual start, set/cleared actual finish. */
-function progressChanges(task, percent_complete) {
-  const todayStr = (() => {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-  })();
+function plannedDates(task, allTasks, options = {}) {
+  const map = options.scheduledMap || runScheduleEngine(allTasks, options.projectStart, options.calendar, {
+    dataDate: options.dataDate, criticalToleranceDays: options.criticalToleranceDays || 0,
+  });
+  const resolved = map.get(task.id);
+  return { start: resolved?.startStr || task.start_date, finish: resolved?.finishStr || task.end_date };
+}
+
+/** Whether a % update will backfill an actual date, and so needs the planned dates. */
+function needsPlannedDates(task, percent_complete) {
+  return (percent_complete > 0 && !task.actual_start) || (percent_complete >= 100 && !task.actual_finish);
+}
+
+/**
+ * The progress fields a % update writes: backfilled actual start, set/cleared
+ * actual finish. `planned` is where the task is drawn now (plannedDates).
+ */
+function progressChanges(task, percent_complete, planned = { start: task.start_date, finish: task.end_date }) {
+  const todayStr = localTodayStr();
 
   const changes = { percent_complete };
   if (percent_complete > 0 && !task.actual_start) {
     // Backfill: assume the task started as planned (progress is usually
     // logged mid-task, not the moment work began). Only use today when the
     // planned start hasn't arrived yet (work genuinely started early).
-    changes.actual_start = task.start_date && task.start_date <= todayStr
-      ? task.start_date
+    changes.actual_start = planned.start && planned.start <= todayStr
+      ? planned.start
       : todayStr;
   }
   if (percent_complete >= 100 && !task.actual_finish) {
-    changes.actual_finish = todayStr;
+    // Ticked off after its planned finish: assume it finished as planned and
+    // only the update is late. Stamping today would stretch the bar to today
+    // and push every task after it. A finish that really was late is entered
+    // as the actual finish date in the progress panel. On or before the
+    // planned finish it's today, so an early finish still pulls work in.
+    let finish = planned.finish && planned.finish < todayStr ? planned.finish : todayStr;
+    const started = changes.actual_start || task.actual_start;
+    if (started && finish < started) finish = started;
+    changes.actual_finish = finish;
   }
   if (percent_complete < 100 && task.actual_finish) {
     changes.actual_finish = null; // un-completing a task clears its finish
@@ -323,16 +350,28 @@ function progressChanges(task, percent_complete) {
   return changes;
 }
 
+/**
+ * Update percent complete and actual dates.
+ *
+ * Pure percent bumps don't move other tasks (fast path: direct save), and
+ * neither does ticking off a task late: it's recorded as finishing on its
+ * planned finish. An actual date that differs from where the task is drawn —
+ * an early finish, or work started early — reruns the engine so its
+ * successors move with it.
+ */
 export async function updateTaskProgress(taskId, percent_complete, allTasks, options = {}) {
   const task = allTasks.find(t => t.id === taskId);
   if (!task) throw new Error(`Task ${taskId} not found`);
 
-  const changes = progressChanges(task, percent_complete);
+  const planned = needsPlannedDates(task, percent_complete)
+    ? plannedDates(task, allTasks, options)
+    : { start: task.start_date, finish: task.end_date };
+  const changes = progressChanges(task, percent_complete, planned);
 
   const finishSlipped = percent_complete >= 100
     && (changes.actual_finish || task.actual_finish)
-    && (changes.actual_finish || task.actual_finish) !== task.end_date;
-  const startSlipped = changes.actual_start && changes.actual_start !== task.start_date;
+    && (changes.actual_finish || task.actual_finish) !== planned.finish;
+  const startSlipped = changes.actual_start && changes.actual_start !== planned.start;
   // Un-completing clears actual_finish, which unpins the task — its computed
   // finish (and every successor) can move, so the cascade must run.
   const uncompleted = 'actual_finish' in changes && changes.actual_finish === null;
@@ -383,10 +422,11 @@ export function extendedDuration(task, extraDays, { percent = task.percent_compl
 
 /**
  * Changes for a field update from site: the % complete, plus extra working
- * days when the task needs more time.
+ * days when the task needs more time. `planned` is where the task is drawn
+ * now (defaults to its stored dates).
  */
-export function fieldUpdateChanges(task, { percent_complete, extraDays = 0 }, { dataDate = null } = {}) {
-  const changes = progressChanges(task, percent_complete);
+export function fieldUpdateChanges(task, { percent_complete, extraDays = 0 }, { dataDate = null, planned } = {}) {
+  const changes = progressChanges(task, percent_complete, planned);
   if (extraDays > 0) {
     changes.duration = extendedDuration(task, extraDays, { percent: percent_complete, dataDate });
   }
@@ -402,7 +442,7 @@ export function fieldUpdateChanges(task, { percent_complete, extraDays = 0 }, { 
 export function previewFieldUpdate(taskId, update, allTasks, options = {}) {
   const task = allTasks.find(t => t.id === taskId);
   if (!task) throw new Error(`Task ${taskId} not found`);
-  const changes = fieldUpdateChanges(task, update, options);
+  const changes = fieldUpdateChanges(task, update, withPlanned(task, update, allTasks, options));
   const mergedTasks = allTasks.map(t => (t.id === taskId ? { ...t, ...changes } : t));
   const scheduledMap = runScheduleEngine(mergedTasks, options.projectStart, options.calendar, { dataDate: options.dataDate, criticalToleranceDays: options.criticalToleranceDays || 0 });
   return { duration: changes.duration ?? task.duration, finishStr: scheduledMap.get(taskId)?.finishStr || null };
@@ -415,7 +455,14 @@ export function previewFieldUpdate(taskId, update, allTasks, options = {}) {
 export async function extendTask(taskId, update, allTasks, options = {}) {
   const task = allTasks.find(t => t.id === taskId);
   if (!task) throw new Error(`Task ${taskId} not found`);
-  return applyScheduleUpdate(taskId, fieldUpdateChanges(task, update, options), allTasks, options);
+  return applyScheduleUpdate(taskId, fieldUpdateChanges(task, update, withPlanned(task, update, allTasks, options)), allTasks, options);
+}
+
+/** fieldUpdateChanges options with the task's drawn dates, when a backfill needs them. */
+function withPlanned(task, update, allTasks, options) {
+  return needsPlannedDates(task, update.percent_complete)
+    ? { ...options, planned: plannedDates(task, allTasks, options) }
+    : options;
 }
 
 /**

@@ -132,29 +132,73 @@ describe('updateTaskDependency', () => {
   });
 });
 
+/** Run `fn` with "today" pinned to a local date (yyyy-MM-dd). */
+async function onDay(day, fn) {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date(`${day}T10:00:00`));
+  try {
+    return await fn();
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
 describe('updateTaskProgress', () => {
   it('takes the fast path (no cascade) for an on-time completion', async () => {
-    const tasks = makeTasks();
-    const d = new Date();
-    const todayStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    tasks[0].end_date = todayStr; // planned finish is today -> completing now is on-time
-
-    await updateTaskProgress('A', 100, tasks, OPTS);
+    // A is planned to finish Fri 9 Jan; ticked off that day
+    await onDay('2026-01-09', () => updateTaskProgress('A', 100, makeTasks(), OPTS));
     expect(bulkUpdateSchedule).not.toHaveBeenCalled();
     expect(Task.update).toHaveBeenCalledTimes(1);
     expect(Task.update.mock.calls[0][1].percent_complete).toBe(100);
-    expect(Task.update.mock.calls[0][1].actual_finish).toBe(todayStr);
+    expect(Task.update.mock.calls[0][1].actual_finish).toBe('2026-01-09');
   });
 
-  it('cascades when the task finishes late (real slip trigger)', async () => {
-    const tasks = makeTasks();
-    // Planned finish 2026-01-09; actual finish (today, real clock) differs -> slip
-    await updateTaskProgress('A', 100, tasks, OPTS);
+  it('a task ticked off after its planned finish keeps that finish and moves nothing', async () => {
+    // A planned to finish Fri 9 Jan; the tick comes in on Tue 20 Jan
+    const { patches, scheduledMap } = await onDay('2026-01-20', () => updateTaskProgress('A', 100, makeTasks(), OPTS));
 
-    // The engine repins A to its actual finish and pushes B
+    const payload = Task.update.mock.calls[0][1];
+    expect(payload.actual_start).toBe('2026-01-05');
+    expect(payload.actual_finish).toBe('2026-01-09'); // planned finish, not the tick day
+    expect(patches).toEqual([]);
+    expect(bulkUpdateSchedule).not.toHaveBeenCalled();
+    expect([scheduledMap.get('B').startStr, scheduledMap.get('B').finishStr]).toEqual(['2026-01-12', '2026-01-13']);
+  });
+
+  it('records where the task is drawn, not stale stored dates', async () => {
+    // A predecessor Z pushes A to Mon 12 - Fri 16 Jan and B to Mon 19 - Tue 20,
+    // but their stored dates are still the old 5-9 Jan / 12-13 Jan (published,
+    // so the cascade was never saved).
+    const tasks = makeTasks();
+    tasks.unshift({
+      id: 'Z', project_id: 'p1', name: 'Z', parent_id: null,
+      start_date: '2026-01-05', end_date: '2026-01-09', duration: 5,
+      predecessors: [], percent_complete: 0, actual_start: null, actual_finish: null, constraint: null,
+    });
+    tasks.find(t => t.id === 'A').predecessors = [{ predecessor_id: 'Z', type: 'FS', lag_hours: 0, is_elapsed: false }];
+    const LOCKED = { ...OPTS, lockedProjectIds: new Set(['p1']) };
+
+    const { scheduledMap } = await onDay('2026-01-27', () => updateTaskProgress('A', 100, tasks, LOCKED));
+
+    const payload = Task.update.mock.calls[0][1];
+    expect([payload.actual_start, payload.actual_finish]).toEqual(['2026-01-12', '2026-01-16']);
+    expect(scheduledMap.get('B').startStr).toBe('2026-01-19'); // where it was drawn before the tick
+  });
+
+  it('uses the caller\'s schedule for the planned dates when given one', async () => {
+    const scheduledMap = new Map([['A', { startStr: '2026-01-06', finishStr: '2026-01-12' }]]);
+    await onDay('2026-01-20', () => updateTaskProgress('A', 100, makeTasks(), { ...OPTS, scheduledMap }));
+    const payload = Task.update.mock.calls[0][1];
+    expect([payload.actual_start, payload.actual_finish]).toEqual(['2026-01-06', '2026-01-12']);
+  });
+
+  it('an early finish still pulls the successors in', async () => {
+    // A planned to finish Fri 9 Jan, done Wed 7 Jan
+    await onDay('2026-01-07', () => updateTaskProgress('A', 100, makeTasks(), OPTS));
+    expect(Task.update.mock.calls[0][1].actual_finish).toBe('2026-01-07');
     expect(bulkUpdateSchedule).toHaveBeenCalled();
-    const patched = bulkUpdateSchedule.mock.calls[0][0];
-    expect(patched.some(p => p.id === 'B')).toBe(true);
+    const b = bulkUpdateSchedule.mock.calls[0][0].find(p => p.id === 'B');
+    expect(b.start_date).toBe('2026-01-08');
   });
 
   it('backfills actual_start from the planned start on first progress', async () => {
@@ -205,11 +249,11 @@ describe('locked (published) programme', () => {
     for (const field of ['start_date', 'end_date', 'duration']) expect(payload).not.toHaveProperty(field);
   });
 
-  it('still shows the slip in the returned schedule (engine pins to actuals)', async () => {
+  it('a late tick leaves the successors where they were', async () => {
     const tasks = makeTasks();
     const { scheduledMap } = await updateTaskProgress('A', 100, tasks, LOCKED);
-    // B follows A's actual finish (today), so it is no longer at its planned 12 Jan
-    expect(scheduledMap.get('B').startStr).not.toBe('2026-01-12');
+    // A is recorded as finishing on its planned 9 Jan, so B stays at 12 Jan
+    expect(scheduledMap.get('B').startStr).toBe('2026-01-12');
   });
 
   it('un-completing saves without a cascade too', async () => {
@@ -224,7 +268,13 @@ describe('locked (published) programme', () => {
 
   it('only locks the listed projects', async () => {
     const tasks = makeTasks();
-    await updateTaskProgress('A', 100, tasks, { ...OPTS, lockedProjectIds: new Set(['other']) });
+    tasks[0].percent_complete = 100;
+    tasks[0].actual_start = '2026-01-05';
+    tasks[0].actual_finish = '2026-01-07';
+    tasks[1].start_date = '2026-01-08'; // B was cascaded in behind the early finish
+    tasks[1].end_date = '2026-01-09';
+    // Un-completing cascades B back out when the project isn't locked
+    await updateTaskProgress('A', 50, tasks, { ...OPTS, lockedProjectIds: new Set(['other']) });
     expect(bulkUpdateSchedule).toHaveBeenCalled();
   });
 
@@ -237,10 +287,12 @@ describe('locked (published) programme', () => {
 
   it('updateTaskFull saves progress and notes directly, no cascade', async () => {
     const tasks = makeTasks();
-    const { patches } = await updateTaskFull('A', {
+    const { patches, scheduledMap } = await updateTaskFull('A', {
       percent_complete: 100, actual_start: '2026-01-05', actual_finish: '2026-01-14', status_notes: 'Done',
     }, tasks, LOCKED);
     expect(patches).toEqual([]);
+    // An entered late finish still shows the slip: B follows A's Wed 14 Jan finish
+    expect(scheduledMap.get('B').startStr).toBe('2026-01-15');
     expect(bulkUpdateSchedule).not.toHaveBeenCalled();
     expect(Task.update).toHaveBeenCalledTimes(1);
     expect(Task.update.mock.calls[0][1]).toEqual({

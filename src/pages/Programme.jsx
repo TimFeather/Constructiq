@@ -260,7 +260,10 @@ export default function Programme() {
     dataDate: selectedProjectId !== 'all' ? (programme?.data_date || null) : null,
     criticalToleranceDays: selectedProjectId !== 'all' ? (programme?.critical_slack_tolerance_days || 0) : 0,
     lockedProjectIds,
-  }), [user?.id, projectStart, programme, companyCalendar, tasks, selectedProjectId, lockedProjectIds]);
+    // Where each task is drawn now (per project in All Projects), so ticking
+    // a task off records the dates the Gantt shows
+    scheduledMap,
+  }), [user?.id, projectStart, programme, companyCalendar, tasks, selectedProjectId, lockedProjectIds, scheduledMap]);
 
   // Publish freezes the schedule for non-admins; admin can always edit/unpublish.
   const programmeLocked = programme?.status === 'published';

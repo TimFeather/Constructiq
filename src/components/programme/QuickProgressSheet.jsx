@@ -89,7 +89,7 @@ export default function QuickProgressSheet({
     }
   }, [task, open]);
 
-  // Finishing the task makes "more time" moot — the actual finish records the slip
+  // Finishing the task makes "more time" moot
   const extending = canExtend && percent < 100;
   const extraDays = !extending ? 0
     : newFinish ? (extraDaysForFinish?.(planned?.finishStr, newFinish) || 0)
@@ -277,7 +277,11 @@ export default function QuickProgressSheet({
               {(runningLate || completedLate) && (
                 <div className="flex items-center gap-2 mb-2 p-2 rounded-md border border-amber-500/40 bg-amber-500/10 text-xs text-amber-700">
                   <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0" />
-                  <span>This task is past its planned finish</span>
+                  <span>
+                    {completedLate
+                      ? `Past its planned finish — it will be recorded as finished ${fmtDay(planned.finishStr)}, so the tasks after it stay put`
+                      : 'This task is past its planned finish'}
+                  </span>
                 </div>
               )}
               <Label>Delay reason {reasonRequired ? '(required to add days)' : '(optional)'}</Label>

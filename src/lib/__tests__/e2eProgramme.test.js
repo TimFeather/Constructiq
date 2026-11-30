@@ -25,7 +25,7 @@ import { parseXML } from '../scheduleImportParsers.js';
 import { computeImportDiff, isUpdateImport } from '../scheduleImportDiff.js';
 import { buildMspdiXml } from '../scheduleExport.js';
 import { runScheduleEngine, calendarForProgramme } from '../scheduling/scheduleEngine.js';
-import { updateTaskProgress } from '../scheduleUpdateService.js';
+import { updateTaskProgress, updateTaskFull } from '../scheduleUpdateService.js';
 import { captureBaseline, buildBaselineMap, calculateVariance } from '../scheduling/baselineEngine.js';
 
 // A small but realistic construction programme, dated as MS Project would
@@ -157,15 +157,39 @@ describe('Phase 7 E2E: import → schedule → slip → baseline → diff → ex
     }
   });
 
-  it('a late field completion cascades downstream by exact working days across Waitangi Day', async () => {
-    // Field save flow (Phase 6): Excavation planned to finish Wed 28 Jan is
-    // completed today, Mon 2 Feb — 3 working days late.
+  it('ticking a task off after its planned finish records that finish and moves nothing', async () => {
+    // Excavation was planned to finish Wed 28 Jan; it's ticked off today,
+    // Mon 2 Feb. The update is late, not the work, so nothing downstream moves.
+    const before = runScheduleEngine(tasks, PROJECT_START, calendar);
+
+    const { patches, scheduledMap } = await updateTaskProgress('t3', 100, tasks, {
+      userId: 'user-1', projectStart: PROJECT_START, calendar, dataDate: null,
+    });
+
+    expect(Task.update).toHaveBeenCalledWith('t3', expect.objectContaining({
+      percent_complete: 100,
+      actual_start: '2026-01-22',
+      actual_finish: '2026-01-28',
+    }));
+    expect(patches).toEqual([]);
+    expect(bulkUpdateSchedule).not.toHaveBeenCalled();
+    for (const id of ['t5', 't6', 't7']) {
+      expect([id, scheduledMap.get(id).startStr, scheduledMap.get(id).finishStr])
+        .toEqual([id, before.get(id).startStr, before.get(id).finishStr]);
+    }
+  });
+
+  it('a late actual finish cascades downstream by exact working days across Waitangi Day', async () => {
+    // Progress panel: Excavation planned to finish Wed 28 Jan is recorded as
+    // actually finishing Mon 2 Feb — 3 working days late.
     const baselineMap = buildBaselineMap(
       captureBaseline(tasks, runScheduleEngine(tasks, PROJECT_START, calendar))
         .map(r => ({ ...r, baseline_id: 'bl1' }))
     );
 
-    const { patches, scheduledMap } = await updateTaskProgress('t3', 100, tasks, {
+    const { patches, scheduledMap } = await updateTaskFull('t3', {
+      percent_complete: 100, actual_start: '2026-01-22', actual_finish: '2026-02-02',
+    }, tasks, {
       userId: 'user-1', projectStart: PROJECT_START, calendar, dataDate: null,
     });
 
@@ -203,9 +227,12 @@ describe('Phase 7 E2E: import → schedule → slip → baseline → diff → ex
   });
 
   it('never writes the legacy JSONB predecessors column', async () => {
-    await updateTaskProgress('t3', 100, tasks, {
+    await updateTaskFull('t3', {
+      percent_complete: 100, actual_start: '2026-01-22', actual_finish: '2026-02-02',
+    }, tasks, {
       userId: 'user-1', projectStart: PROJECT_START, calendar, dataDate: null,
     });
+    expect(bulkUpdateSchedule).toHaveBeenCalled();
     for (const [, payload] of Task.update.mock.calls) {
       expect(payload).not.toHaveProperty('predecessors');
     }
